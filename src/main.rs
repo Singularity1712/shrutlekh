@@ -1,10 +1,11 @@
-use std::{time::{Duration, Instant}};
-use flexaudio::{OutputFormat, SourceKind, StreamConfig, open};
-use hound::{SampleFormat, WavSpec, WavWriter};
+use std::{sync::mpsc, thread, time::{Duration, Instant}};
 use std::path::Path;
-use transcribe_rs::whisper_cpp::{WhisperEngine, WhisperInferenceParams};
+use flexaudio::{OutputFormat, SourceKind, StreamConfig, open};
+// use hound::{SampleFormat, WavSpec, WavWriter};
+use transcribe_rs::{TranscribeOptions, vad::{EnergyVad, SmoothedVad}, whisper_cpp::{WhisperEngine, WhisperInferenceParams}};
+use transcribe_rs::transcriber::{Transcriber, VadChunked, VadChunkedConfig};
 
-const MODEL_PATH: &str = "models/ggml-small.en.bin";
+const MODEL_PATH: &str = "models/ggml-small.en-q8_0.bin";
 const LANGUAGE: &str = "en";
 
 fn to_i16(sample: f32) -> i16 {
@@ -36,15 +37,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         output: output,
         ..Default::default()
     })?;
-    let spec = WavSpec {
-        channels: output.channels,
-        sample_rate: output.sample_rate,
-        bits_per_sample: 16,
-        sample_format: SampleFormat::Int
-    };
-    let mut writer = WavWriter::create("capture.wav", spec)?;
+    // let spec = WavSpec {
+    //     channels: output.channels,
+    //     sample_rate: output.sample_rate,
+    //     bits_per_sample: 16,
+    //     sample_format: SampleFormat::Int
+    // };
+    // Live Translation Shii
+    let mut engine = WhisperEngine::load(Path::new(MODEL_PATH))?;
+    let vad = SmoothedVad::new(Box::new(EnergyVad::new(480, 0.01)), 15, 15, 2);
+    let mut chunker = VadChunked::new(
+        Box::new(vad),
+        VadChunkedConfig {
+            min_chunk_secs: 0.5,
+            max_chunk_secs: 7.0,
+            padding_secs: 0.2,
+            smart_split_search_secs: Some(2.0),
+            ..Default::default()
+        },
+        TranscribeOptions {
+            language: Some(LANGUAGE.to_string()),
+            ..Default::default()
+        },
+    );
+    // let mut writer = WavWriter::create("capture.wav", spec)?;
+    let (tx, rx) = mpsc::channel::<Vec<f32>>();
+    let worker = thread::spawn(move || {
+        while let Ok(samples) = rx.recv() {
+            match chunker.feed(&mut engine, &samples) {
+                Ok(results) => {
+                    for res in results {
+                        let text = res.text.trim();
+                        if !text.is_empty() {
+                            println!("{text}");
+                        }
+                    }
+                }
+                Err(e) => eprintln!("Transcription Error: {e}"),
+            }
+        }
+        if let Ok(full) = chunker.finish(&mut engine) {
+            eprintln!("--- Session Transcript ---\n {}", full.text);
+        }
+    });
     stream.start()?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         while let Some(chunk) = stream.poll_chunk() {
             /* println!(
@@ -53,25 +90,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 chunk.rms,
                 chunk.peak,
                 chunk.data.len()
-            ); */
+            );
             for &sample in &chunk.data {
                 writer.write_sample(to_i16(sample))?;
+            }*/ 
+            if tx.send(chunk.data).is_err() {
+                break;
             }
         }
         while let Some(event) = stream.poll_event() {
             eprintln!("stream event: {event:?}");
         }
 
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(20));
     }
     stream.stop();
     while let Some(chunk) = stream.poll_chunk() {
-        for &sample in &chunk.data {
-            writer.write_sample(to_i16(sample))?;
-        }
+        let _ = tx.send(chunk.data);
     }
-    writer.finalize()?;
-    let text = transcribe(Path::new("capture.wav"))?;
-    println!("{text}");
+    // while let Some(chunk) = stream.poll_chunk() {
+    //     for &sample in &chunk.data {
+    //         writer.write_sample(to_i16(sample))?;
+    //     }
+    // }
+    // writer.finalize()?;
+    // println!("Starting Transcription!");
+    // let text = transcribe(Path::new("capture.wav"))?;
+    // println!("{text}");
+    drop(tx);
+    let _  = worker.join();
     Ok(())
 }
