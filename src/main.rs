@@ -5,7 +5,7 @@ use flexaudio::{OutputFormat, SourceKind, StreamConfig, open};
 use transcribe_rs::{
     TranscribeError, TranscribeOptions,
     vad::{EnergyVad, SmoothedVad},
-    whisper_cpp::{WhisperEngine, WhisperInferenceParams, WhisperLoadParams, gpu::list_gpu_devices},
+    whisper_cpp::{WhisperEngine, WhisperLoadParams, gpu::list_gpu_devices},
 };
 use transcribe_rs::transcriber::{Transcriber, VadChunked, VadChunkedConfig};
 
@@ -68,13 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         output: output,
         ..Default::default()
     })?;
-    // let spec = WavSpec {
-    //     channels: output.channels,
-    //     sample_rate: output.sample_rate,
-    //     bits_per_sample: 16,
-    //     sample_format: SampleFormat::Int
-    // };
-    // Live Translation Shii
+    // Live Translation
     let mut engine = load_whisper_with_fallback(Path::new(MODEL_PATH))?;
     let vad = SmoothedVad::new(Box::new(EnergyVad::new(480, 0.01)), 15, 15, 2);
     let mut chunker = VadChunked::new(
@@ -91,7 +85,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
     );
-    // let mut writer = WavWriter::create("capture.wav", spec)?;
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
     let worker = thread::spawn(move || {
         while let Ok(samples) = rx.recv() {
