@@ -2,29 +2,60 @@ use std::{sync::mpsc, thread, time::{Duration, Instant}};
 use std::path::Path;
 use flexaudio::{OutputFormat, SourceKind, StreamConfig, open};
 // use hound::{SampleFormat, WavSpec, WavWriter};
-use transcribe_rs::{TranscribeOptions, vad::{EnergyVad, SmoothedVad}, whisper_cpp::{WhisperEngine, WhisperInferenceParams}};
+use transcribe_rs::{
+    TranscribeError, TranscribeOptions,
+    vad::{EnergyVad, SmoothedVad},
+    whisper_cpp::{WhisperEngine, WhisperInferenceParams, WhisperLoadParams, gpu::list_gpu_devices},
+};
 use transcribe_rs::transcriber::{Transcriber, VadChunked, VadChunkedConfig};
 
 const MODEL_PATH: &str = "models/ggml-small.en-q8_0.bin";
 const LANGUAGE: &str = "en";
 
-fn to_i16(sample: f32) -> i16 {
-    (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
-}
 
-fn transcribe(wav_path: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    let mut engine = WhisperEngine::load(Path::new(MODEL_PATH))?;
-    let samples = transcribe_rs::audio::read_wav_samples(wav_path)?;
+fn load_whisper_with_fallback(model_path: &Path) -> Result<WhisperEngine, TranscribeError> {
+    let gpus = list_gpu_devices();
+    if !gpus.is_empty() {
+        eprintln!("Detected {} GPU(s): {:?}", gpus.len(), gpus);
 
-    let result = engine.transcribe_with(
-        &samples,
-        &WhisperInferenceParams {
-            language: Some(LANGUAGE.to_string()),
+        match WhisperEngine::load_with_params(model_path, WhisperLoadParams::default()) {
+            Ok(engine) => {
+                eprintln!("Loaded Whisper on GPU (flash_attn=true)");
+                return Ok(engine);
+            }
+            Err(e) => {
+                eprintln!("GPU load with flash_attn failed ({e}); retrying with flash_attn=false");
+            }
+        }
+
+        match WhisperEngine::load_with_params(
+            model_path,
+            WhisperLoadParams {
+                use_gpu: true,
+                flash_attn: false,
+                ..Default::default()
+            },
+        ) {
+            Ok(engine) => {
+                eprintln!("Loaded Whisper on GPU (flash_attn=false)");
+                return Ok(engine);
+            }
+            Err(e) => {
+                eprintln!("GPU load failed ({e}); falling back to CPU");
+            }
+        }
+    } else {
+        eprintln!("No GPU backend devices found; using CPU");
+    }
+
+    WhisperEngine::load_with_params(
+        model_path,
+        WhisperLoadParams {
+            use_gpu: false,
+            flash_attn: false,
             ..Default::default()
         },
-    )?;
-
-    Ok(result.text)
+    )
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -44,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     //     sample_format: SampleFormat::Int
     // };
     // Live Translation Shii
-    let mut engine = WhisperEngine::load(Path::new(MODEL_PATH))?;
+    let mut engine = load_whisper_with_fallback(Path::new(MODEL_PATH))?;
     let vad = SmoothedVad::new(Box::new(EnergyVad::new(480, 0.01)), 15, 15, 2);
     let mut chunker = VadChunked::new(
         Box::new(vad),
@@ -84,16 +115,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         while let Some(chunk) = stream.poll_chunk() {
-            /* println!(
-                "frames={} rms={:.4} peak={:.4} len={}",
-                chunk.frames,
-                chunk.rms,
-                chunk.peak,
-                chunk.data.len()
-            );
-            for &sample in &chunk.data {
-                writer.write_sample(to_i16(sample))?;
-            }*/ 
             if tx.send(chunk.data).is_err() {
                 break;
             }
@@ -108,15 +129,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(chunk) = stream.poll_chunk() {
         let _ = tx.send(chunk.data);
     }
-    // while let Some(chunk) = stream.poll_chunk() {
-    //     for &sample in &chunk.data {
-    //         writer.write_sample(to_i16(sample))?;
-    //     }
-    // }
-    // writer.finalize()?;
-    // println!("Starting Transcription!");
-    // let text = transcribe(Path::new("capture.wav"))?;
-    // println!("{text}");
     drop(tx);
     let _  = worker.join();
     Ok(())
